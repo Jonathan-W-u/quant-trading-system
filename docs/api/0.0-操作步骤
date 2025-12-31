@@ -1,0 +1,35 @@
+第一步：初始化Git仓库和分支
+```bash
+# 1. 在项目根目录初始化Git
+cd E:\Stock\quant-trading-system
+git init
+
+# 2. 添加远程仓库
+git remote add origin git@github.com:Jonathan-W-u/quant-trading-system.git
+
+# 3. 创建专门的分支用于代码生成
+git checkout -b code-generation
+
+# 4. 创建.gitignore文件（如不存在）
+
+第二步：分批生成代码文件
+我将按照以下顺序分批提供user_service的完整代码：
+
+批次划分计划：
+
+Batch-001：基础配置和目录结构文件
+
+Batch-002：FastAPI应用核心文件
+
+Batch-003：模型和数据库相关文件
+
+Batch-004：API路由和端点文件
+
+Batch-005：服务和CRUD文件
+
+Batch-006：工具类和中间件文件
+
+Batch-007：脚本和测试文件
+
+第三步：执行第一批次（Batch-001）
+在当前对话中，我将提供第一批次的文件。完成后，请执行：

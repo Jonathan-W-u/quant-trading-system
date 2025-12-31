@@ -1,0 +1,961 @@
+
+### 文件2: `docker-compose.yml`
+```yaml
+# docker-compose.yml - 量化交易系统完整基础配置
+# 说明：此文件定义了所有服务的通用配置，不包含环境特定配置
+# 单实例多数据库架构：一个MySQL实例，多个数据库；一个Redis实例，多个DB；一个InfluxDB实例，多个bucket
+
+version: '3.8'
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-healthcheck: &default-healthcheck
+  interval: 30s
+  timeout: 10s
+  retries: 3
+  start_period: 30s
+
+# 创建包含所有通用配置的锚点
+x-common-config: &common-config
+  # MySQL配置
+  MYSQL_HOST: ${MYSQL_HOST}
+  MYSQL_PORT: ${MYSQL_PORT}
+  MYSQL_USER: ${MYSQL_USER}
+  MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+  MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+  
+  # Redis配置
+  REDIS_HOST: ${REDIS_HOST}
+  REDIS_PORT: ${REDIS_PORT}
+  REDIS_PASSWORD: ${REDIS_PASSWORD}
+  
+  # InfluxDB配置
+  INFLUXDB_URL: http://${INFLUXDB_HOST}:${INFLUXDB_PORT}
+  INFLUXDB_TOKEN: ${INFLUXDB_TOKEN}
+  INFLUXDB_ORG: ${INFLUXDB_ORG}
+  
+  # 通用配置
+  DEBUG: ${DEBUG}
+  ENVIRONMENT: ${ENVIRONMENT}
+  LOG_LEVEL: ${LOG_LEVEL}
+  SERVICE_HOST: 0.0.0.0
+  API_V1_STR: ${API_V1_STR}
+  KAFKA_BOOTSTRAP_SERVERS: ${KAFKA_BOOTSTRAP_SERVERS}
+
+services:
+  # ==================== 数据库与基础设施层 ====================
+  mysql-master:
+    image: mysql:8.0
+    container_name: quant-mysql
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      MYSQL_CHARSET: utf8mb4
+      MYSQL_COLLATION: utf8mb4_unicode_ci
+    ports:
+      - "${MYSQL_PORT}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./infrastructure/databases/mysql/init.sql:/docker-entrypoint-initdb.d/init.sql
+      - ./infrastructure/databases/mysql/my.cnf:/etc/mysql/conf.d/my.cnf
+    networks:
+      - quant-network
+    restart: unless-stopped
+    command: >
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_unicode_ci
+      --default-authentication-plugin=mysql_native_password
+      --max-connections=1000
+      --innodb-buffer-pool-size=256M
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u${MYSQL_USER}", "-p${MYSQL_PASSWORD}"]
+      timeout: 20s
+      retries: 10
+      start_period: 30s
+
+  influxdb:
+    image: influxdb:2.7
+    container_name: quant-influxdb
+    environment:
+      DOCKER_INFLUXDB_INIT_MODE: setup
+      DOCKER_INFLUXDB_INIT_USERNAME: ${INFLUXDB_USER}
+      DOCKER_INFLUXDB_INIT_PASSWORD: ${INFLUXDB_PASSWORD}
+      DOCKER_INFLUXDB_INIT_ORG: ${INFLUXDB_ORG}
+      DOCKER_INFLUXDB_INIT_BUCKET: ${INFLUXDB_BUCKET_MARKET_DATA}
+      DOCKER_INFLUXDB_INIT_ADMIN_TOKEN: ${INFLUXDB_TOKEN}
+      DOCKER_INFLUXDB_INIT_RETENTION: 0
+    ports:
+      - "${INFLUXDB_PORT}:8086"
+    volumes:
+      - influxdb_data:/var/lib/influxdb2
+      - ./infrastructure/databases/influxdb/influxdb.conf:/etc/influxdb2/config.toml
+    networks:
+      - quant-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8086/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: quant-redis
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD}
+      --appendonly yes
+      --maxmemory 2gb
+      --maxmemory-policy allkeys-lru
+      --databases 16
+    ports:
+      - "${REDIS_PORT}:6379"
+    volumes:
+      - redis_data:/data
+      - ./infrastructure/databases/redis/redis.conf:/usr/local/etc/redis/redis.conf
+    networks:
+      - quant-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      timeout: 5s
+      retries: 5
+
+  # ==================== 消息队列层 ====================
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    container_name: quant-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+      ZOOKEEPER_SYNC_LIMIT: 5
+    ports:
+      - "2181:2181"
+    networks:
+      - quant-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "bash", "-c", "echo ruok | nc localhost 2181 | grep imok"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    container_name: quant-kafka
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_MESSAGE_MAX_BYTES: 1000012
+    ports:
+      - "9093:9093"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    networks:
+      - quant-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "kafka-topics", "--bootstrap-server", "localhost:9092", "--list"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # ==================== 第一阶段：基础业务服务 (8001-8004) ====================
+  user-service:
+    build: 
+      context: ./services/user_service
+      dockerfile: Dockerfile
+    container_name: quant-user-service
+    environment:
+      <<: *common-config
+      # 服务特定数据库
+      MYSQL_DATABASE: ${MYSQL_DATABASE_USER}
+      DATABASE_URL: mysql+aiomysql://${MYSQL_USER}:${MYSQL_PASSWORD}@${MYSQL_HOST}:${MYSQL_PORT}/${MYSQL_DATABASE_USER}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@${REDIS_HOST}:${REDIS_PORT}/0
+      # 服务特定配置
+      SECRET_KEY: ${SECRET_KEY}
+      ALGORITHM: ${ALGORITHM}
+      ACCESS_TOKEN_EXPIRE_MINUTES: ${ACCESS_TOKEN_EXPIRE_MINUTES}
+      REFRESH_TOKEN_EXPIRE_DAYS: ${REFRESH_TOKEN_EXPIRE_DAYS}
+      SERVICE_PORT: 8001
+      # 模拟交易权限配置
+      ENABLE_SIMULATION_MODE: ${ENABLE_SIMULATION_MODE}
+      DEFAULT_SIMULATION_ROLES: ${DEFAULT_SIMULATION_ROLES}
+    ports:
+      - "8001:8001"
+    networks:
+      - quant-network
+    depends_on:
+      mysql-master:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+    volumes:
+      - ./services/user_service:/app
+      - user_logs:/app/logs
+      - ./secrets/api_keys:/app/secrets:ro
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      <<: *default-healthcheck
+
+  data-service:
+    build: 
+      context: ./services/data_service
+      dockerfile: Dockerfile
+    container_name: quant-data-service
+    environment:
+      <<: *common-config
+      # 服务特定数据库
+      MYSQL_DATABASE: ${MYSQL_DATABASE_DATA}
+      DATABASE_URL: mysql+aiomysql://${MYSQL_USER}:${MYSQL_PASSWORD}@${MYSQL_HOST}:${MYSQL_PORT}/${MYSQL_DATABASE_DATA}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@${REDIS_HOST}:${REDIS_PORT}/1
+      # InfluxDB bucket
+      INFLUXDB_BUCKET: ${INFLUXDB_BUCKET_MARKET_DATA}
+      # 数据API密钥
+      ALPHA_VANTAGE_API_KEY: ${ALPHA_VANTAGE_API_KEY}
+      TIINGO_API_KEY: ${TIINGO_API_KEY}
+      POLYGON_API_KEY: ${POLYGON_API_KEY}
+      MOCK_DATA_ENABLED: ${MOCK_DATA_ENABLED}
+      # 模拟数据配置
+      ENABLE_SIMULATION_DATA: ${ENABLE_SIMULATION_DATA}
+      SIMULATION_DATA_PATH: ${SIMULATION_DATA_PATH}
+      # 服务配置
+      SERVICE_PORT: 8002
+      DATA_UPDATE_INTERVAL: ${DATA_UPDATE_INTERVAL}
+      HISTORICAL_DATA_RETENTION_DAYS: ${HISTORICAL_DATA_RETENTION_DAYS}
+    ports:
+      - "8002:8002"
+    networks:
+      - quant-network
+    depends_on:
+      influxdb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mysql-master:
+        condition: service_healthy
+    restart: unless-stopped
+    volumes:
+      - ./services/data_service:/app
+      - market_data:/app/data
+      - data_logs:/app/logs
+      - ./data/market_data:/app/data/market_data:rw
+      - ./data/simulation_data:/app/data/simulation_data:rw
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
+      <<: *default-healthcheck
+
+  factor-service:
+    build: 
+      context: ./services/factor_service
+      dockerfile: Dockerfile
+    container_name: quant-factor-service
+    environment:
+      <<: *common-config
+      # 服务特定数据库
+      MYSQL_DATABASE: ${MYSQL_DATABASE_FACTOR}
+      DATABASE_URL: mysql+aiomysql://${MYSQL_USER}:${MYSQL_PASSWORD}@${MYSQL_HOST}:${MYSQL_PORT}/${MYSQL_DATABASE_FACTOR}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@${REDIS_HOST}:${REDIS_PORT}/2
+      # InfluxDB bucket
+      INFLUXDB_BUCKET: ${INFLUXDB_BUCKET_FACTOR_RESULTS}
+      # 服务依赖
+      DATA_SERVICE_URL: ${DATA_SERVICE_URL}
+      # 因子挖掘配置
+      ENABLE_FACTOR_MINING: ${ENABLE_FACTOR_MINING}
+      FACTOR_MINING_WORKERS: ${FACTOR_MINING_WORKERS}
+      FACTOR_CACHE_TTL: ${FACTOR_CACHE_TTL}
+      # 服务配置
+      SERVICE_PORT: 8003
+    ports:
+      - "8003:8003"
+    networks:
+      - quant-network
+    depends_on:
+      mysql-master:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      influxdb:
+        condition: service_healthy
+      data-service:
+        condition: service_healthy
+    restart: unless-stopped
+    volumes:
+      - ./services/factor_service:/app
+      - factor_logs:/app/logs
+      - factor_data:/app/data
+      - ./data/factor_data:/app/data/factor_data:rw
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8003/health"]
+      <<: *default-healthcheck
+
+  # ==================== 第二阶段：指标服务 ====================
+  indicator-service:
+    build: 
+      context: ./services/indicator_service
+      dockerfile: Dockerfile
+    container_name: quant-indicator-service
+    environment:
+      <<: *common-config
+      # 服务特定数据库
+      MYSQL_DATABASE: ${MYSQL_DATABASE_INDICATOR}
+      DATABASE_URL: mysql+aiomysql://${MYSQL_USER}:${MYSQL_PASSWORD}@${MYSQL_HOST}:${MYSQL_PORT}/${MYSQL_DATABASE_INDICATOR}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@${REDIS_HOST}:${REDIS_PORT}/3
+      # InfluxDB bucket
+      INFLUXDB_BUCKET: ${INFLUXDB_BUCKET_INDICATOR_RESULTS}
+      # 服务依赖
+      DATA_SERVICE_URL: ${DATA_SERVICE_URL}
+      FACTOR_SERVICE_URL: ${FACTOR_SERVICE_URL}
+      # 指标配置
+      INDICATOR_CACHE_TTL: ${INDICATOR_CACHE_TTL}
+      SIGNAL_THRESHOLD: ${SIGNAL_THRESHOLD}
+      TECHNICAL_INDICATORS_ENABLED: ${TECHNICAL_INDICATORS_ENABLED}
+      INDICATOR_UPDATE_INTERVAL: ${INDICATOR_UPDATE_INTERVAL}
+      # 服务配置
+      SERVICE_PORT: 8004
+    ports:
+      - "8004:8004"
+    networks:
+      - quant-network
+    depends_on:
+      data-service:
+        condition: service_healthy
+      factor-service:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mysql-master:
+        condition: service_healthy
+    restart: unless-stopped
+    volumes:
+      - ./services/indicator_service:/app
+      - indicator_logs:/app/logs
+      - indicator_data:/app/data
+      - ./data/indicator_data:/app/data/indicator_data:rw
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8004/health"]
+      <<: *default-healthcheck
+
+  # ==================== 第三阶段：策略与回测服务 (8005-8006) ====================
+  strategy-service:
+    build: 
+      context: ./services/strategy_service
+      dockerfile: Dockerfile
+    container_name: quant-strategy-service
+    environment:
+      <<: *common-config
+      # 服务特定数据库
+      MYSQL_DATABASE: ${MYSQL_DATABASE_STRATEGY}
+      DATABASE_URL: mysql+aiomysql://${MYSQL_USER}:${MYSQL_PASSWORD}@${MYSQL_HOST}:${MYSQL_PORT}/${MYSQL_DATABASE_STRATEGY}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@${REDIS_HOST}:${REDIS_PORT}/4
+      # 服务依赖
+      DATA_SERVICE_URL: ${DATA_SERVICE_URL}
+      FACTOR_SERVICE_URL: ${FACTOR_SERVICE_URL}
+      INDICATOR_SERVICE_URL: ${INDICATOR_SERVICE_URL}
+      BACKTEST_SERVICE_URL: ${BACKTEST_SERVICE_URL}
+      CORE_ENGINE_URL: ${CORE_ENGINE_URL}
+      # 策略配置
+      ENABLE_SIMULATION_STRATEGIES: ${ENABLE_SIMULATION_STRATEGIES}
+      STRATEGY_EXECUTION_TIMEOUT: ${STRATEGY_EXECUTION_TIMEOUT}
+      MAX_CONCURRENT_STRATEGIES: ${MAX_CONCURRENT_STRATEGIES}
+      # 服务配置
+      SERVICE_PORT: 8005
+    ports:
+      - "8005:8005"
+    networks:
+      - quant-network
+    depends_on:
+      data-service:
+        condition: service_healthy
+      factor-service:
+        condition: service_healthy
+      indicator-service:
+        condition: service_healthy
+    restart: unless-stopped
+    volumes:
+      - ./services/strategy_service:/app
+      - strategy_logs:/app/logs
+      - strategy_data:/app/data
+      - ./data/test_data:/app/data/test_data:rw
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8005/health"]
+      <<: *default-healthcheck
+
+  backtest-service:
+    build: 
+      context: ./services/backtest_service
+      dockerfile: Dockerfile
+    container_name: quant-backtest-service
+    environment:
+      <<: *common-config
+      # 服务特定数据库
+      MYSQL_DATABASE: ${MYSQL_DATABASE_BACKTEST}
+      DATABASE_URL: mysql+aiomysql://${MYSQL_USER}:${MYSQL_PASSWORD}@${MYSQL_HOST}:${MYSQL_PORT}/${MYSQL_DATABASE_BACKTEST}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@${REDIS_HOST}:${REDIS_PORT}/5
+      # InfluxDB bucket
+      INFLUXDB_BUCKET: ${INFLUXDB_BUCKET_BACKTEST_RESULTS}
+      # 服务依赖
+      DATA_SERVICE_URL: ${DATA_SERVICE_URL}
+      FACTOR_SERVICE_URL: ${FACTOR_SERVICE_URL}
+      INDICATOR_SERVICE_URL: ${INDICATOR_SERVICE_URL}
+      STRATEGY_SERVICE_URL: ${STRATEGY_SERVICE_URL}
+      # 回测配置
+      BACKTEST_WORKER_COUNT: ${BACKTEST_WORKER_COUNT}
+      BACKTEST_MAX_MEMORY: ${BACKTEST_MAX_MEMORY}
+      ENABLE_PARALLEL_BACKTEST: ${ENABLE_PARALLEL_BACKTEST}
+      # 服务配置
+      SERVICE_PORT: 8006
+    ports:
+      - "8006:8006"
+    networks:
+      - quant-network
+    depends_on:
+      data-service:
+        condition: service_healthy
+      factor-service:
+        condition: service_healthy
+      indicator-service:
+        condition: service_healthy
+      strategy-service:
+        condition: service_healthy
+    restart: unless-stopped
+    volumes:
+      - ./services/backtest_service:/app
+      - backtest_data:/app/data
+      - backtest_logs:/app/logs
+      - ./data/backtest_data:/app/data/backtest_data:rw
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8006/health"]
+      <<: *default-healthcheck
+
+  # ==================== 第四阶段：账户与交易服务 (8007-8008) ====================
+  account-service:
+    build: 
+      context: ./services/account_service
+      dockerfile: Dockerfile
+    container_name: quant-account-service
+    environment:
+      <<: *common-config
+      # 服务特定数据库
+      MYSQL_DATABASE: ${MYSQL_DATABASE_ACCOUNT}
+      DATABASE_URL: mysql+aiomysql://${MYSQL_USER}:${MYSQL_PASSWORD}@${MYSQL_HOST}:${MYSQL_PORT}/${MYSQL_DATABASE_ACCOUNT}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@${REDIS_HOST}:${REDIS_PORT}/6
+      # 服务依赖
+      USER_SERVICE_URL: ${USER_SERVICE_URL}
+      TRADE_SERVICE_URL: ${TRADE_SERVICE_URL}
+      CORE_ENGINE_URL: ${CORE_ENGINE_URL}
+      # 账户配置
+      DEFAULT_VIRTUAL_BALANCE: ${DEFAULT_VIRTUAL_BALANCE}
+      ENABLE_ACCOUNT_SWITCHING: ${ENABLE_ACCOUNT_SWITCHING}
+      MAX_ACCOUNTS_PER_USER: ${MAX_ACCOUNTS_PER_USER}
+      # 服务配置
+      SERVICE_PORT: 8007
+    ports:
+      - "8007:8007"
+    networks:
+      - quant-network
+    depends_on:
+      user-service:
+        condition: service_healthy
+      mysql-master:
+        condition: service_healthy
+    restart: unless-stopped
+    volumes:
+      - ./services/account_service:/app
+      - account_logs:/app/logs
+      - account_data:/app/data
+      - ./secrets/exchange_configs:/app/secrets/exchange_configs:ro
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8007/health"]
+      <<: *default-healthcheck
+
+  trade-service:
+    build: 
+      context: ./services/trade_service
+      dockerfile: Dockerfile
+    container_name: quant-trade-service
+    environment:
+      <<: *common-config
+      # 服务特定数据库
+      MYSQL_DATABASE: ${MYSQL_DATABASE_TRADE}
+      DATABASE_URL: mysql+aiomysql://${MYSQL_USER}:${MYSQL_PASSWORD}@${MYSQL_HOST}:${MYSQL_PORT}/${MYSQL_DATABASE_TRADE}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@${REDIS_HOST}:${REDIS_PORT}/7
+      # 服务依赖
+      ACCOUNT_SERVICE_URL: ${ACCOUNT_SERVICE_URL}
+      STRATEGY_SERVICE_URL: ${STRATEGY_SERVICE_URL}
+      CORE_ENGINE_URL: ${CORE_ENGINE_URL}
+      # 交易配置
+      ENABLE_VIRTUAL_TRADING: ${ENABLE_VIRTUAL_TRADING}
+      ENABLE_LIVE_TRADING: ${ENABLE_LIVE_TRADING}
+      DEFAULT_EXECUTION_MODE: ${DEFAULT_EXECUTION_MODE}
+      ORDER_EXECUTION_TIMEOUT: ${ORDER_EXECUTION_TIMEOUT}
+      # 模拟交易配置
+      SIMULATION_FILL_PROBABILITY: ${SIMULATION_FILL_PROBABILITY}
+      SIMULATION_LATENCY_MS: ${SIMULATION_LATENCY_MS}
+      SIMULATION_SLIPPAGE_RATE: ${SIMULATION_SLIPPAGE_RATE}
+      # 服务配置
+      SERVICE_PORT: 8008
+    ports:
+      - "8008:8008"
+    networks:
+      - quant-network
+    depends_on:
+      account-service:
+        condition: service_healthy
+      strategy-service:
+        condition: service_healthy
+    restart: unless-stopped
+    volumes:
+      - ./services/trade_service:/app
+      - trade_logs:/app/logs
+      - trade_data:/app/data
+      - ./secrets/exchange_configs:/app/secrets/exchange_configs:ro
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8008/health"]
+      <<: *default-healthcheck
+
+  # ==================== 第五阶段：核心交易引擎 (8009) ====================
+  core-engine:
+    build: 
+      context: ./core-engine
+      dockerfile: Dockerfile
+    container_name: quant-core-engine
+    environment:
+      <<: *common-config
+      # 服务特定数据库
+      MYSQL_DATABASE: ${MYSQL_DATABASE_CORE}
+      DATABASE_URL: mysql+aiomysql://${MYSQL_USER}:${MYSQL_PASSWORD}@${MYSQL_HOST}:${MYSQL_PORT}/${MYSQL_DATABASE_CORE}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@${REDIS_HOST}:${REDIS_PORT}/8
+      # InfluxDB bucket
+      INFLUXDB_BUCKET: ${INFLUXDB_BUCKET_SYSTEM_MONITORING}
+      # ==================== 核心引擎特定配置 ====================
+      # 事件总线配置
+      EVENT_BUS_TYPE: ${EVENT_BUS_TYPE}
+      EVENT_CHANNELS: ${EVENT_CHANNELS}
+      
+      # 执行模式配置
+      EXECUTION_MODE: ${EXECUTION_MODE}
+      SLIPPAGE_RATE: ${SLIPPAGE_RATE}
+      COMMISSION_RATE: ${COMMISSION_RATE}
+      MAX_ORDER_SIZE: ${MAX_ORDER_SIZE}
+      DEFAULT_QUANTITY: ${DEFAULT_QUANTITY}
+      
+      # 模拟交易配置
+      SIMULATION_FILL_PROBABILITY: ${SIMULATION_FILL_PROBABILITY}
+      SIMULATION_PARTIAL_FILL: ${SIMULATION_PARTIAL_FILL}
+      SIMULATION_LATENCY_MS: ${SIMULATION_LATENCY_MS}
+      ENABLE_HISTORICAL_REPLAY: ${ENABLE_HISTORICAL_REPLAY}
+      HISTORICAL_REPLAY_SPEED: ${HISTORICAL_REPLAY_SPEED}
+      
+      # 数据配置
+      DATA_UPDATE_INTERVAL: ${DATA_UPDATE_INTERVAL}
+      DATA_CACHE_SIZE: ${DATA_CACHE_SIZE}
+      DEFAULT_SYMBOLS: ${DEFAULT_SYMBOLS}
+      REAL_TIME_DATA_ENABLED: ${REAL_TIME_DATA_ENABLED}
+      
+      # 风险配置
+      MAX_POSITION_SIZE: ${MAX_POSITION_SIZE}
+      MAX_DAILY_LOSS: ${MAX_DAILY_LOSS}
+      MAX_POSITION_PER_SYMBOL: ${MAX_POSITION_PER_SYMBOL}
+      STOP_LOSS_PERCENT: ${STOP_LOSS_PERCENT}
+      ENABLE_AUTO_RISK_CONTROL: ${ENABLE_AUTO_RISK_CONTROL}
+      
+      # 性能监控配置
+      REPORT_DIR: ${REPORT_DIR}
+      METRICS_UPDATE_INTERVAL: ${METRICS_UPDATE_INTERVAL}
+      PERFORMANCE_MONITORING_ENABLED: ${PERFORMANCE_MONITORING_ENABLED}
+      
+      # AI集成配置
+      ENABLE_AI_INTEGRATION: ${ENABLE_AI_INTEGRATION}
+      AI_PREDICTION_INTERVAL: ${AI_PREDICTION_INTERVAL}
+      
+      # 服务依赖URL
+      USER_SERVICE_URL: ${USER_SERVICE_URL}
+      DATA_SERVICE_URL: ${DATA_SERVICE_URL}
+      FACTOR_SERVICE_URL: ${FACTOR_SERVICE_URL}
+      INDICATOR_SERVICE_URL: ${INDICATOR_SERVICE_URL}
+      STRATEGY_SERVICE_URL: ${STRATEGY_SERVICE_URL}
+      BACKTEST_SERVICE_URL: ${BACKTEST_SERVICE_URL}
+      ACCOUNT_SERVICE_URL: ${ACCOUNT_SERVICE_URL}
+      TRADE_SERVICE_URL: ${TRADE_SERVICE_URL}
+      AI_MODEL_SERVICE_URL: ${AI_MODEL_SERVICE_URL}
+      
+      # FastAPI配置
+      SERVICE_PORT: 8009
+    ports:
+      - "8009:8009"
+    networks:
+      - quant-network
+    depends_on:
+      redis:
+        condition: service_healthy
+      mysql-master:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+      data-service:
+        condition: service_healthy
+      factor-service:
+        condition: service_healthy
+      user-service:
+        condition: service_healthy
+    restart: unless-stopped
+    volumes:
+      - ./core-engine:/app
+      - core_logs:/app/logs
+      - core_reports:/app/reports
+      - core_data:/app/data
+      - ./infrastructure/ssl/certs:/ssl:ro
+      - ./data/market_data:/app/data/market_data:ro
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8009/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    command: >
+      sh -c "
+      echo '等待依赖服务启动...' &&
+      sleep 20 &&
+      echo '启动核心引擎...' &&
+      python scripts/init_db.py &&
+      python main.py --api
+      "
+
+  # ==================== 第六阶段：AI模型服务 (8010) ====================
+  ai-model-service:
+    build: 
+      context: ./services/ai_model_service
+      dockerfile: Dockerfile
+    container_name: quant-ai-model-service
+    environment:
+      <<: *common-config
+      # 服务特定数据库
+      MYSQL_DATABASE: ${MYSQL_DATABASE_AI_MODEL}
+      DATABASE_URL: mysql+aiomysql://${MYSQL_USER}:${MYSQL_PASSWORD}@${MYSQL_HOST}:${MYSQL_PORT}/${MYSQL_DATABASE_AI_MODEL}
+      REDIS_URL: redis://:${REDIS_PASSWORD}@${REDIS_HOST}:${REDIS_PORT}/9
+      # 服务依赖
+      DATA_SERVICE_URL: ${DATA_SERVICE_URL}
+      FACTOR_SERVICE_URL: ${FACTOR_SERVICE_URL}
+      INDICATOR_SERVICE_URL: ${INDICATOR_SERVICE_URL}
+      CORE_ENGINE_URL: ${CORE_ENGINE_URL}
+      # AI模型配置
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY}
+      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      HUGGINGFACE_TOKEN: ${HUGGINGFACE_TOKEN}
+      # AI模型训练配置
+      ENABLE_MODEL_TRAINING: ${ENABLE_MODEL_TRAINING}
+      TRAINING_WORKER_COUNT: ${TRAINING_WORKER_COUNT}
+      MODEL_CACHE_SIZE: ${MODEL_CACHE_SIZE}
+      # 因子挖掘AI配置
+      ENABLE_FACTOR_MINING_AI: ${ENABLE_FACTOR_MINING_AI}
+      AI_FACTOR_GENERATION_ENABLED: ${AI_FACTOR_GENERATION_ENABLED}
+      # 服务配置
+      SERVICE_PORT: 8010
+    ports:
+      - "8010:8010"
+    networks:
+      - quant-network
+    depends_on:
+      data-service:
+        condition: service_healthy
+      factor-service:
+        condition: service_healthy
+      indicator-service:
+        condition: service_healthy
+    restart: unless-stopped
+    volumes:
+      - ./services/ai_model_service:/app
+      - ai_model_data:/app/models
+      - ai_model_logs:/app/logs
+      - ai_model_cache:/app/cache
+      - ./ai-models:/app/ai-models:rw
+      - ./data/test_data:/app/data/test_data:rw
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8010/health"]
+      <<: *default-healthcheck
+
+  # ==================== API网关层 ====================
+  nginx:
+    build: 
+      context: ./gateway/nginx
+      dockerfile: Dockerfile
+    container_name: quant-nginx
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./gateway/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./gateway/nginx/conf.d:/etc/nginx/conf.d:ro
+      - ./gateway/ssl:/etc/nginx/ssl
+      - nginx_logs:/var/log/nginx
+    networks:
+      - quant-network
+    depends_on:
+      - user-service
+      - data-service
+      - factor-service
+      - indicator-service
+      - strategy-service
+      - backtest-service
+      - account-service
+      - trade-service
+      - core-engine
+      - ai-model-service
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ==================== 前端服务 ====================
+  frontend:
+    build: 
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: quant-frontend
+    environment:
+      REACT_APP_API_URL: ${REACT_APP_API_URL}
+      REACT_APP_WS_URL: ${REACT_APP_WS_URL}
+      REACT_APP_ENVIRONMENT: ${REACT_APP_ENVIRONMENT}
+      REACT_APP_ENABLE_SIMULATION: ${REACT_APP_ENABLE_SIMULATION}
+      REACT_APP_ENABLE_AI_FEATURES: ${REACT_APP_ENABLE_AI_FEATURES}
+    ports:
+      - "3000:3000"
+    networks:
+      - quant-network
+    depends_on:
+      - nginx
+    restart: unless-stopped
+    volumes:
+      - ./frontend:/app
+      - frontend_node_modules:/app/node_modules
+      - frontend_build:/app/build
+    logging: *default-logging
+
+  # ==================== 监控与运维层 ====================
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: quant-prometheus
+    volumes:
+      - ./infrastructure/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - quant-network
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--storage.tsdb.retention.time=200h'
+      - '--web.enable-lifecycle'
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: quant-grafana
+    environment:
+      GF_SERVER_HTTP_PORT: 3001
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD}
+      GF_INSTALL_PLUGINS: grafana-piechart-panel,grafana-clock-panel
+      GF_FEATURE_TOGGLES_ENABLE: "publicDashboards"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./infrastructure/monitoring/grafana/provisioning:/etc/grafana/provisioning
+    ports:
+      - "3001:3001"
+    networks:
+      - quant-network
+    restart: unless-stopped
+
+  # ==================== Redis管理工具 ====================
+  redisinsight:
+    image: redislabs/redisinsight:latest
+    container_name: quant-redisinsight
+    environment:
+      REDISINSIGHT_USER: admin
+      REDISINSIGHT_PASSWORD: ${REDISINSIGHT_PASSWORD}
+      REDISINSIGHT_NO_ANALYTICS: "true"
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    ports:
+      - "8081:5540"
+    volumes:
+      - redisinsight_data:/db
+    networks:
+      - quant-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:5540/ || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  # ==================== 数据库管理工具 ====================
+  adminer:
+    image: adminer:latest
+    container_name: quant-adminer
+    environment:
+      ADMINER_DESIGN: dracula
+      ADMINER_DEFAULT_SERVER: mysql-master
+      ADMINER_DEFAULT_DB: ${MYSQL_DATABASE_USER}
+    ports:
+      - "8080:8080"
+    networks:
+      - quant-network
+    restart: unless-stopped
+    depends_on:
+      mysql-master:
+        condition: service_healthy
+
+  # ==================== 容器管理工具 ====================
+  portainer:
+    image: portainer/portainer-ce:latest
+    container_name: quant-portainer
+    command: -H unix:///var/run/docker.sock
+    ports:
+      - "9000:9000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - portainer_data:/data
+    networks:
+      - quant-network
+    restart: unless-stopped
+
+  # ==================== 时序数据库管理工具 ====================
+  chronograf:
+    image: chronograf:latest
+    container_name: quant-chronograf
+    environment:
+      INFLUXDB_URL: http://influxdb:8086
+      INFLUXDB_USERNAME: ${INFLUXDB_USER}
+      INFLUXDB_PASSWORD: ${INFLUXDB_PASSWORD}
+    ports:
+      - "8888:8888"
+    networks:
+      - quant-network
+    restart: unless-stopped
+    depends_on:
+      influxdb:
+        condition: service_healthy
+
+# ==================== 网络配置 ====================
+networks:
+  quant-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+          gateway: 172.20.0.1
+
+# ==================== 数据卷配置 ====================
+volumes:
+  # 数据库数据
+  mysql_data:
+    driver: local
+  influxdb_data:
+    driver: local
+  redis_data:
+    driver: local
+  kafka_data:
+    driver: local
+  
+  # 应用数据
+  market_data:
+    driver: local
+  factor_data:
+    driver: local
+  indicator_data:
+    driver: local
+  strategy_data:
+    driver: local
+  backtest_data:
+    driver: local
+  account_data:
+    driver: local
+  trade_data:
+    driver: local
+  core_data:
+    driver: local
+  ai_model_data:
+    driver: local
+  ai_model_cache:
+    driver: local
+
+  # 核心引擎数据
+  core_reports:
+    driver: local
+  
+  # 日志数据
+  user_logs:
+    driver: local
+  data_logs:
+    driver: local
+  factor_logs:
+    driver: local
+  indicator_logs:
+    driver: local
+  strategy_logs:
+    driver: local
+  backtest_logs:
+    driver: local
+  account_logs:
+    driver: local
+  trade_logs:
+    driver: local
+  core_logs:
+    driver: local
+  ai_model_logs:
+    driver: local
+  nginx_logs:
+    driver: local
+  
+  # 前端
+  frontend_node_modules:
+    driver: local
+  frontend_build:
+    driver: local
+  
+  # 监控数据
+  prometheus_data:
+    driver: local
+  grafana_data:
+    driver: local
+
+  # 开发工具数据
+  redisinsight_data:
+    driver: local
+  portainer_data:
+    driver: local
